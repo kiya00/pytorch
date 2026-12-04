@@ -12,14 +12,18 @@ green-context-backed memory pools.  ``__torch_function__`` then forks each
 Pointwise tails (relu, bias-add, gelu, ...) consume the concatenated output.
 """
 
+import ast
 import contextlib
 import functools
+import os
+import re
 import unittest
 import warnings
 from typing import NamedTuple
 from unittest import mock
 
 import torch
+import torch._inductor.config as inductor_config
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.testing._internal.common_device_type import (
@@ -27,6 +31,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
 )
 from torch.testing._internal.common_utils import (
+    get_cycles_per_ms,
     HardwareClassification,
     parametrize,
     run_tests,
@@ -318,6 +323,39 @@ class _SharedLinearTwoCalls(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _capture_localized_aot(module, *forward_args):
+    """Compile *module* (which must already be localized) through the
+    AOT path and return the post-AOT FX graph.
+
+    The capture goes through ``aot_module_simplified`` directly so that
+    inductor's own lowering is bypassed -- we only need the desugared FX
+    graph.  Localization writes per-branch ``aten.mm`` / ``aten.addmm``
+    nodes there, plus an ``aten.cat`` per linear, plus
+    ``meta["custom"]["stream"] = idx`` on each per-branch node.
+    """
+    captured = []
+
+    def aot_compiler(gm_aot, example_inputs):
+        captured.append(gm_aot)
+        return gm_aot
+
+    def capturing_backend(gm, example_inputs):
+        from torch._functorch.aot_autograd import aot_module_simplified
+
+        return aot_module_simplified(
+            gm,
+            example_inputs,
+            fw_compiler=aot_compiler,
+        )
+
+    compiled = torch.compile(module, backend=capturing_backend, fullgraph=True)
+    with torch.inference_mode():
+        compiled(*forward_args)
+        torch.cuda.synchronize()
+    (graph,) = captured
+    return graph
+
+
 def _eager_and_localized(
     module_cls, ctor_args, forward_args, dtype=torch.float32, *, device="cuda"
 ):
@@ -458,6 +496,56 @@ class TestLocalizeContract(TestCase):
             with torch.inference_mode():
                 torch.cuda.localize(m)
         self.assertFalse(_is_localized_tensor(m[0].weight))
+
+    @_requires_green_contexts
+    def test_mark_static_halves_default_marks_halves(self):
+        """By default, ``torch.cuda.localize`` marks each per-domain
+        half of every localized weight/bias with
+        ``mark_static_address``.  Cudagraph_trees then knows the halves'
+        data pointers are stable across iters and can skip the per-iter
+        copy it would otherwise emit for non-static inputs.
+
+        Implementation note: the mark has to be applied *after*
+        ``swap_tensors``.  ``nn.Parameter(_LocalizedTensor)`` detach()es
+        its input, which rebuilds the halves in the detach handler as
+        fresh Python objects (same storage).
+        Marking pre-Parameter would silently get dropped, hence this
+        test.
+        """
+        m = _OneLinear(64, 128, bias=True).cuda()
+        with torch.inference_mode():
+            torch.cuda.localize(m)  # default: mark_static_halves=True
+        w = m.fc.weight
+        b = m.fc.bias
+        self.assertEqual(
+            getattr(w._half0, "_dynamo_static_input_type", None),
+            "unguarded",
+        )
+        self.assertEqual(
+            getattr(w._half1, "_dynamo_static_input_type", None),
+            "unguarded",
+        )
+        self.assertEqual(
+            getattr(b._half0, "_dynamo_static_input_type", None),
+            "unguarded",
+        )
+        self.assertEqual(
+            getattr(b._half1, "_dynamo_static_input_type", None),
+            "unguarded",
+        )
+
+    @_requires_green_contexts
+    def test_mark_static_halves_false_leaves_halves_unmarked(self):
+        """``mark_static_halves=False`` must leave the halves unmarked."""
+        m = _OneLinear(64, 128, bias=True).cuda()
+        with torch.inference_mode():
+            torch.cuda.localize(m, mark_static_halves=False)
+        w = m.fc.weight
+        b = m.fc.bias
+        self.assertIsNone(getattr(w._half0, "_dynamo_static_input_type", None))
+        self.assertIsNone(getattr(w._half1, "_dynamo_static_input_type", None))
+        self.assertIsNone(getattr(b._half0, "_dynamo_static_input_type", None))
+        self.assertIsNone(getattr(b._half1, "_dynamo_static_input_type", None))
 
     @unittest.skipIf(not TEST_CUDA, "CUDA not available")
     def test_localize_skips_and_warns_once_when_unsupported(self):
@@ -807,6 +895,413 @@ class TestLocalizationDtypes(TestCase):
             _OneLinear, (64, 128), (x,), dtype=dtype, device=device
         )
         self.assertEqual(y_l, y_e, atol=5e-3, rtol=5e-3)
+
+
+class TestConcatMemPool(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @inductor_config.patch({"triton.cudagraphs": False, "force_disable_caches": True})
+    @parametrize(
+        "placement", ["default", "same", "to_default", "from_default", "different"]
+    )
+    def test_cat_pool_placement(self, device, placement):
+        from torch._inductor.utils import run_and_get_code
+
+        torch._dynamo.reset()
+        pool = torch.cuda.MemPool()
+        other_pool = torch.cuda.MemPool()
+        src_pool = None if placement in ("default", "from_default") else pool
+        dst_pool = {
+            "default": None,
+            "same": pool,
+            "to_default": None,
+            "from_default": pool,
+            "different": other_pool,
+        }[placement]
+
+        def fn(x, w0, w1):
+            with (
+                torch.cuda.use_mem_pool(src_pool)
+                if src_pool is not None
+                else contextlib.nullcontext()
+            ):
+                y0 = x @ w0
+                y1 = x @ w1
+            with (
+                torch.cuda.use_mem_pool(dst_pool)
+                if dst_pool is not None
+                else contextlib.nullcontext()
+            ):
+                return torch.cat((y0, y1), dim=-1)
+
+        x = torch.randn(64, 128, device=device)
+        w0 = torch.randn(128, 256, device=device)
+        w1 = torch.randn(128, 256, device=device)
+        expected = fn(x, w0, w1)
+        actual, codes = run_and_get_code(torch.compile(fn, fullgraph=True), x, w0, w1)
+        self.assertEqual(actual, expected)
+        code = "\n".join(codes)
+        allocations = len(re.findall(r" = empty_strided_cuda\(", code))
+        copies = len(re.findall(r"^\s+triton_poi_\w+\.run\(", code, re.MULTILINE))
+        self.assertEqual(allocations, 1)
+        self.assertEqual(copies, 0)
+
+    @_requires_green_contexts
+    @inductor_config.patch({"triton.cudagraphs": False, "force_disable_caches": True})
+    @parametrize("bias", [False, True])
+    @parametrize("backend", ["ATEN", "TRITON"])
+    def test_localized_cat_preserves_copies(self, device, bias, backend):
+        from torch._inductor.utils import run_and_get_code
+        from torch.testing._internal.common_cuda import tf32_off
+
+        torch._dynamo.reset()
+        model = nn.Linear(128, 512, bias=bias, device=device).eval()
+        x = torch.randn(64, 128, device=device)
+        with torch.inference_mode(), tf32_off():
+            expected = model(x)
+            torch.cuda.localize(model)
+            with inductor_config.patch(
+                max_autotune=backend == "TRITON", max_autotune_gemm_backends=backend
+            ):
+                compiled = torch.compile(model, fullgraph=True)
+                actual, codes = run_and_get_code(compiled, x)
+        self.assertEqual(actual, expected)
+        code = "\n".join(codes)
+        self.assertEqual(len(re.findall(r" = empty_strided_cuda\(", code)), 3)
+        copies = re.findall(r"^\s+triton_poi_\w+\.run\(", code, re.MULTILINE)
+        self.assertEqual(len(copies), 2)
+        self.assertEqual(code.count("with torch.cuda.use_mem_pool("), 2)
+
+
+instantiate_device_type_tests(TestConcatMemPool, globals(), only_for="cuda")
+
+
+class TestLocalizationCudagraphs(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    def setUp(self):
+        super().setUp()
+        torch._dynamo.reset()
+
+    def tearDown(self):
+        torch._dynamo.reset()
+        super().tearDown()
+
+    def _assert_localized_replay(self, device_index):
+        from torch._inductor.cudagraph_trees import ExecutionState, get_manager
+
+        manager = get_manager(device_index, create_if_none_exists=False)
+        self.assertIsNotNone(manager)
+        self.assertEqual(manager.path_state, ExecutionState.EXECUTION)
+        self.assertTrue(manager.external_pools)
+
+    @_requires_green_contexts
+    @torch.inference_mode()
+    @parametrize("case", ("fused_qkv", "bf16_linear"))
+    def test_localized_replay_numerics(self, device, case):
+        torch.manual_seed(0)
+        if case == "fused_qkv":
+            model = _FusedQKV(64, 4, 16).to(device).eval()
+            dtype, extra_args = torch.float32, (2, 8)
+        else:
+            model = nn.Linear(64, 128, bias=False, device=device, dtype=torch.bfloat16)
+            dtype, extra_args = torch.bfloat16, ()
+        inputs = [torch.randn(16, 64, device=device, dtype=dtype) for _ in range(3)]
+        expected = [model(x, *extra_args) for x in inputs]
+        torch.cuda.localize(model)
+        compiled = torch.compile(model, fullgraph=True, mode="reduce-overhead")
+        for x, ref in zip(inputs, expected):
+            torch.compiler.cudagraph_mark_step_begin()
+            self.assertEqual(compiled(x, *extra_args), ref, rtol=1e-2, atol=1e-2)
+        self._assert_localized_replay(inputs[-1].device.index)
+
+    @_requires_green_contexts
+    @torch.inference_mode()
+    @parametrize("compiled", (False, True))
+    def test_different_caller_streams(self, device, compiled):
+        model = nn.Linear(8, 8, bias=False, device=device)
+        model.weight.fill_(1)
+        x1 = torch.ones(4, 8, device=device)
+        x2 = torch.zeros_like(x1)
+        torch.cuda.localize(model)
+        fn = (
+            torch.compile(model, fullgraph=True, options={"triton.cudagraphs": False})
+            if compiled
+            else model
+        )
+        first, second = torch.cuda.Stream(), torch.cuda.Stream()
+        first.wait_stream(torch.cuda.current_stream())
+        # Warm up allocations so the test exercises buffer reuse.
+        with torch.cuda.stream(first):
+            fn(x1)
+        torch.cuda.synchronize()
+        # Delay cat so the second call can overwrite the first branch's output.
+        delay = int(50 * get_cycles_per_ms())
+        with torch.cuda.stream(model.weight._streams[1]):
+            torch.cuda._sleep(delay)
+        with torch.cuda.stream(first):
+            out = fn(x1)
+        with torch.cuda.stream(second):
+            fn(x2)
+        torch.cuda.synchronize()
+        self.assertEqual(out, torch.full_like(out, 8))
+
+    @_requires_green_contexts
+    @torch.inference_mode()
+    @parametrize(
+        "caller",
+        ("eager", "no_cudagraphs", "cudagraph_skip", "uncaptured_size", "aot_eager"),
+    )
+    def test_call_concurrent_with_replay(self, device, caller):
+        # A localized call that does not replay a CUDA graph must not get the
+        # blocks a concurrent replay on another stream writes to.
+        model = nn.Linear(8, 8, bias=False, device=device)
+        model.weight.fill_(1)
+        x1 = torch.ones(4, 8, device=device)
+        x2 = torch.zeros_like(x1)
+        torch.cuda.localize(model)
+        graphed = torch.compile(model, mode="reduce-overhead", fullgraph=True)
+        # Under reduce-overhead, a dynamic graph is either skipped by cudagraphs
+        # or, for a size not in cudagraph_capture_sizes, run without capture.
+        fn = {
+            "eager": model,
+            "no_cudagraphs": torch.compile(
+                model, fullgraph=True, options={"triton.cudagraphs": False}
+            ),
+            "cudagraph_skip": torch.compile(
+                lambda x: model(x), mode="reduce-overhead", dynamic=True
+            ),
+            "uncaptured_size": torch.compile(
+                lambda x: model(x), mode="reduce-overhead", dynamic=True
+            ),
+            "aot_eager": torch.compile(model, backend="aot_eager"),
+        }[caller]
+        config = {
+            "triton.cudagraph_skip_dynamic_graphs": caller == "cudagraph_skip",
+            # TODO: graph partitions break localization's stream codegen.
+            "graph_partition": caller != "cudagraph_skip",
+            "triton.cudagraph_capture_sizes": (
+                (None, 6) if caller == "uncaptured_size" else None
+            ),
+        }
+        replay_stream, call_stream = torch.cuda.Stream(), torch.cuda.Stream()
+        replay_stream.wait_stream(torch.cuda.current_stream())
+        call_stream.wait_stream(torch.cuda.current_stream())
+        with inductor_config.patch(config):
+            with torch.cuda.stream(replay_stream):
+                for _ in range(3):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    graphed(x2)
+            with torch.cuda.stream(call_stream):
+                for _ in range(3):
+                    fn(x1)
+            torch.cuda.synchronize()
+            # Delay the call's cat past a replay on another stream: the replay
+            # must not write to the call's branch outputs.
+            delay = int(50 * get_cycles_per_ms())
+            with torch.cuda.stream(model.weight._streams[1]):
+                torch.cuda._sleep(2 * delay)
+            with torch.cuda.stream(call_stream):
+                out = fn(x1)
+            with torch.cuda.stream(replay_stream):
+                torch.cuda._sleep(delay)
+                torch.compiler.cudagraph_mark_step_begin()
+                replayed = graphed(x2)
+            torch.cuda.synchronize()
+        self.assertEqual(out, torch.full_like(out, 8))
+        self.assertEqual(replayed, torch.zeros_like(replayed))
+        self._assert_localized_replay(x1.device.index)
+
+    @_requires_green_contexts
+    @torch.inference_mode()
+    @inductor_config.patch("triton.slow_path_cudagraph_asserts", True)
+    def test_localize_after_replay(self, device):
+        from torch._inductor.cudagraph_trees import get_container
+
+        x = torch.randn(8, 256, device=device)
+        a = nn.Linear(256, 256, device=device)
+        ref_a = a(x)
+        torch.cuda.localize(a)
+        compiled_a = torch.compile(a, mode="reduce-overhead", fullgraph=True)
+        for _ in range(3):
+            compiled_a(x)
+
+        b = nn.Linear(256, 256, device=device)
+        ref_b = b(x)
+        torch.cuda.localize(b)
+        h = torch.compile(torch.sin, mode="reduce-overhead", fullgraph=True)
+        h(x)
+
+        c = nn.Linear(256, 256, device=device)
+        ref_c = c(x)
+        torch.cuda.localize(c)
+        self.assertEqual(a(x), ref_a)
+        self.assertEqual(b(x), ref_b)
+        self.assertEqual(c(x), ref_c)
+        manager = get_container(x.device.index).tree_manager
+        self.assertIsNotNone(manager)
+        self.assertGreater(manager.debug_checkpointing_counter, 0)
+
+    @torch.inference_mode()
+    def test_rejects_cached_workspace(self, device):
+        model = nn.Linear(8, 8, device=device)
+        with mock.patch.dict(os.environ, TORCH_CUBLAS_WORKSPACE_CACHE="1"):
+            with self.assertRaisesRegex(RuntimeError, "TORCH_CUBLAS_WORKSPACE_CACHE"):
+                torch.cuda.localize(model)
+        for param in model.parameters():
+            self.assertIs(type(param), nn.Parameter)
+
+
+instantiate_device_type_tests(TestLocalizationCudagraphs, globals(), only_for="cuda")
+
+
+class TestLocalizationAllocatorMeta(TestCase):
+    """Per-branch matmul outputs (and any pointwise tail duplicates) are
+    routed into the matching locality-domain mempool.  These tests pin
+    three layers of that contract:
+
+    * the localized dispatch stamps ``meta['custom']['mempool']`` on
+      every per-branch FX node, paired by branch with the existing
+      ``stream`` index;
+    * the inductor wrapper consumes that meta and emits
+      ``with torch.cuda.use_mem_pool(...)`` around the matching
+      scheduler node's allocations;
+    * non-localized compiles still produce single-pool allocations.
+    """
+
+    hw_classification = HardwareClassification.CUDA
+
+    def setUp(self):
+        super().setUp()
+        torch._dynamo.reset()
+
+    @_requires_green_contexts
+    def test_localized_branch_and_join_metadata(self):
+        model = _OneLinear(64, 128).cuda().eval()
+        x = torch.randn(16, 64, device="cuda")
+        with torch.inference_mode():
+            torch.cuda.localize(model)
+        gm = _capture_localized_aot(model, x)
+
+        num_domains = torch.cuda.green_contexts.get_num_locality_domains(x.device.index)
+        aten = torch.ops.aten
+        matmuls = [
+            node
+            for node in gm.graph.nodes
+            if node.op == "call_function"
+            and node.target in (aten.mm.default, aten.addmm.default)
+        ]
+        self.assertEqual(len(matmuls), num_domains)
+        streams, pools = set(), set()
+        for node in matmuls:
+            meta = node.meta.get("custom", {})
+            self.assertIs(meta.get("localization"), True)
+            self.assertIsNotNone(
+                meta.get("stream"), f"{node} is missing stream metadata"
+            )
+            self.assertIsNotNone(
+                meta.get("mempool"), f"{node} is missing pool metadata"
+            )
+            streams.add(meta["stream"])
+            pools.add(meta["mempool"])
+        self.assertEqual(len(streams), num_domains)
+        self.assertEqual(len(pools), num_domains)
+
+        cats = gm.graph.find_nodes(op="call_function", target=aten.cat.default)
+        self.assertTrue(cats, "expected a cat joining the localized branches")
+        for node in cats:
+            meta = node.meta.get("custom", {})
+            self.assertTrue(
+                {"localization", "stream", "mempool"}.isdisjoint(meta),
+                f"{node} unexpectedly carries branch metadata: {meta}",
+            )
+
+    @_requires_green_contexts
+    def test_non_localized_compile_has_no_use_mem_pool_wrap(self):
+        """A baseline (non-localized) compile of the same kind of model
+        must NOT contain any ``use_mem_pool`` wrap.  This is the
+        non-localized-user-code invariant the mempool path commits to."""
+        from torch._inductor.utils import run_and_get_code
+
+        model = _LinearThen(4096, 4096, torch.relu).cuda().eval().to(torch.bfloat16)
+        x = torch.randn(16, 4096, dtype=torch.bfloat16, device="cuda")
+        with torch.inference_mode():
+            _, codes = run_and_get_code(torch.compile(model, fullgraph=True), x)
+
+        self.assertTrue(codes, "no codegen captured from compile")
+        self.assertNotIn("use_mem_pool", "\n\n".join(codes))
+
+    @_requires_green_contexts
+    def test_localized_allocations_and_numerics(self):
+        from torch._inductor.utils import run_and_get_code
+
+        torch.manual_seed(0)
+        model = _LinearThen(4096, 4096, torch.relu).cuda().eval().to(torch.bfloat16)
+        x = torch.randn(16, 4096, dtype=torch.bfloat16, device="cuda")
+        with torch.inference_mode():
+            expected = model(x)
+            torch.cuda.localize(model)
+            actual, codes = run_and_get_code(torch.compile(model, fullgraph=True), x)
+        self.assertEqual(actual, expected, rtol=1e-2, atol=1e-2)
+        self.assertTrue(codes, "no codegen captured from compile")
+
+        pool_lookups, pools_with_allocations = set(), set()
+        for code in codes:
+            for node in ast.walk(ast.parse(code)):
+                if not isinstance(node, ast.With):
+                    continue
+                for context in (item.context_expr for item in node.items):
+                    if not isinstance(context, ast.Call):
+                        continue
+                    if ast.unparse(context.func) != "torch.cuda.use_mem_pool":
+                        continue
+                    self.assertTrue(context.args, "expected a runtime pool lookup")
+                    lookup = ast.unparse(context.args[0])
+                    self.assertRegex(lookup, r"^get_external_object_by_index\(\d+\)$")
+                    keywords = [ast.unparse(keyword) for keyword in context.keywords]
+                    self.assertIn(f"device={x.device.index}", keywords)
+                    pool_lookups.add(lookup)
+                    if any(
+                        isinstance(call, ast.Call)
+                        and isinstance(call.func, ast.Name)
+                        and call.func.id == "empty_strided_cuda"
+                        for statement in node.body
+                        for call in ast.walk(statement)
+                    ):
+                        pools_with_allocations.add(lookup)
+
+        num_domains = torch.cuda.green_contexts.get_num_locality_domains(x.device.index)
+        self.assertEqual(len(pool_lookups), num_domains)
+        self.assertEqual(pools_with_allocations, pool_lookups)
+
+    @_requires_green_contexts
+    def test_compiled_numerics_match_eager_triton_fused(self):
+        """Use max_autotune_gemm_backends="TRITON" so the matmul lowers to a
+        Triton template instead of extern_kernels.mm, and on a workload
+        (Linear -> GELU -> Linear) that gives the template a fusible
+        epilogue.  The default-backend numerics path is already covered
+        above; this exercises the Triton-template path for the same
+        localized forward."""
+        torch.manual_seed(0)
+        eager_model = _LinearGELULinear(64, 64, 32).cuda().eval().to(torch.bfloat16)
+        loc_model = _LinearGELULinear(64, 64, 32).cuda().eval().to(torch.bfloat16)
+        loc_model.load_state_dict(eager_model.state_dict())
+        with torch.inference_mode():
+            torch.cuda.localize(loc_model)
+
+        x = torch.randn(16, 64, dtype=torch.bfloat16, device="cuda")
+        with inductor_config.patch(
+            {
+                "max_autotune_gemm": True,
+                "max_autotune_gemm_backends": "TRITON",
+            }
+        ):
+            with torch.inference_mode():
+                ref = eager_model(x)
+                opt = torch.compile(loc_model, fullgraph=True)
+                out = opt(x)
+                torch.cuda.synchronize()
+        self.assertEqual(out, ref, rtol=1e-2, atol=1e-2)
 
 
 class TestLocalizationRequiresInferenceMode(TestCase):

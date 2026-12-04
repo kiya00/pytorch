@@ -136,7 +136,7 @@ class _LocalizationContext:
             GreenContext,
             is_localization_supported,
         )
-        from torch.cuda.memory import LocalizedAllocator, MemPool
+        from torch.cuda.memory import _LocalizationMemPool, LocalizedAllocator
 
         if not is_localization_supported(device):
             raise RuntimeError(
@@ -152,7 +152,10 @@ class _LocalizationContext:
         # Native pools belong to the current device, independently of allocator.device_id.
         with torch.cuda.device(device):
             pools = [
-                MemPool(LocalizedAllocator(i, device=device).allocator())
+                _LocalizationMemPool(
+                    LocalizedAllocator(i, device=device).allocator(),
+                    LocalizedAllocator(i, device=device).allocator(),
+                )
                 for i in range(num_domains)
             ]
 
@@ -516,10 +519,14 @@ class _LocalizedTensor(torch.Tensor):
                 else:
                     per_branch_kwargs[keyword] = per_branch[b]
 
+            # Stream contexts supply Dynamo's per-branch stream metadata to Inductor.
             with torch.cuda.stream(stream):
                 stream.wait_event(primary._default_event)
-                with torch.cuda.use_mem_pool(
-                    primary._ctx.mempools[b], device=primary._ctx.device
+                with (
+                    torch.fx.traceback.annotate({"localization": True}),
+                    torch.cuda.use_mem_pool(
+                        primary._ctx.mempools[b], device=primary._ctx.device
+                    ),
                 ):
                     h = func(*per_branch_args, **per_branch_kwargs)
                 evt.record(stream)
@@ -607,7 +614,11 @@ def _register_default_localizable_ops() -> None:
         _register_localizable_op(torch.ops.aten.linear.default, localized_args=(1, 2))
 
 
-def localize(module: nn.Module) -> nn.Module:
+def localize(
+    module: nn.Module,
+    *,
+    mark_static_halves: bool = True,
+) -> nn.Module:
     r"""Localize every localizable layer in ``module``'s tree (recursive, in place).
 
     Description:
@@ -679,11 +690,23 @@ def localize(module: nn.Module) -> nn.Module:
           unsupported.
         * **Custom localizable ops** must not retain temporary allocations
           made inside their per-branch execution pools after the call returns.
+        * **CUDA graphs.** Inductor can capture localized modules when CUDA
+          Graph Trees are enabled, for example with
+          ``torch.compile(..., mode="reduce-overhead")``. With
+          ``backend="cudagraphs"``, localized modules run without CUDA graphs.
 
     Args:
         module: the module (or model) to walk. Mutated in place.
             :class:`torch.fx.GraphModule` instances, including nested
             GraphModules, are not supported.
+        mark_static_halves: when True (default), each per-domain
+            half of every localized weight/bias is tagged with
+            :func:`torch._dynamo.mark_static_address`.  The halves live
+            in green-context-pinned mempools so their addresses are
+            stable across iterations; marking them static lets
+            cudagraph_trees skip the per-iter ``_foreach_copy_`` it
+            would otherwise emit.  Set to ``False`` to leave the halves
+            unmarked.
 
     Example::
 
@@ -747,6 +770,14 @@ def localize(module: nn.Module) -> nn.Module:
         # not about this bookkeeping.
         with torch.inference_mode(False):
             torch.utils.swap_tensors(p, new)
+        # nn.Parameter(_LocalizedTensor) detach()s its input, which rebuilds
+        # the halves as fresh tensors, so a tag set before the wrap would be
+        # lost: mark the final halves.
+        if mark_static_halves:
+            from torch._dynamo.decorators import mark_static_address
+
+            for half in p._halves:  # type: ignore[attr-defined]
+                mark_static_address(half)
 
     # Module types some registered op declared, and the parameters to rewrite
     # on each: the op's localized positions, named.  For F.linear those are
