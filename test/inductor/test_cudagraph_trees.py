@@ -518,6 +518,31 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         def num_checkpoints(self):
             return self.get_manager().debug_checkpointing_counter
 
+        @onlyCUDA
+        def test_current_stream_non_current_device(self, device):
+            if torch.cuda.device_count() < 2:
+                self.skipTest("requires a second CUDA device")
+            side = torch.cuda.Stream(device=device)
+            ready, done = torch.cuda.Event(), torch.cuda.Event()
+
+            def fn(x):
+                ready.record(torch.cuda.current_stream(x.device))
+                with torch.cuda.stream(side):
+                    ready.wait()
+                    y = x * 2
+                    done.record()
+                done.wait(torch.cuda.current_stream(x.device))
+                return y + 1
+
+            with torch.cuda.device(1 if self.device_idx == 0 else 0):
+                compiled = torch.compile(fn, mode="reduce-overhead", fullgraph=True)
+                for i in range(4):
+                    torch.compiler.cudagraph_mark_step_begin()
+                    x = torch.full((128,), float(i), device=side.device)
+                    self.assertEqual(compiled(x), x * 2 + 1)
+                manager = self.get_manager(side.device.index)
+                self.assertEqual(manager.path_state, ExecutionState.EXECUTION)
+
         def test_run_simple(self, device):
             def foo(x):
                 return x * x * x

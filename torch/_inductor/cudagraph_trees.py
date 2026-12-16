@@ -57,6 +57,7 @@ import torch._inductor.graph_tree_backend as tree_backend
 import torch.fx
 from torch import Tensor
 from torch._custom_class_base import CustomClassBase
+from torch._dynamo import graph_bytecode_inputs
 from torch._dynamo.callback import CallbackTrigger
 from torch._dynamo.graph_bytecode_inputs import (
     CURRENT_STREAM_INDEX,
@@ -731,14 +732,25 @@ def _update_current_stream_external_object() -> Generator[None, None, None]:
     """Update the external object registry so custom ops see the capture stream.
 
     During cudagraph recording/warmup the current stream differs from the
-    trace-time default stream.  The external object at CURRENT_STREAM_INDEX
-    must reflect the actual current stream so that custom ops (e.g. event
-    record/wait) executed during capture use the right stream.
+    trace-time default stream. Explicit current_stream(device) queries for
+    another device have their own slots. Redirect queries for the capture
+    device as well so event record/wait operations join the capture.
     """
-    set_external_object_by_index(
-        CURRENT_STREAM_INDEX, torch.accelerator.current_stream()
-    )
-    yield
+    stream = torch.accelerator.current_stream()
+    set_external_object_by_index(CURRENT_STREAM_INDEX, stream)
+    refs = graph_bytecode_inputs.index_to_external_object_weakref
+    swapped = []
+    try:
+        for i in graph_bytecode_inputs.current_stream_indices:
+            ref = refs[i]
+            obj = ref()
+            if isinstance(obj, torch.Stream) and obj.device == stream.device:
+                swapped.append((i, ref))
+                refs[i] = weakref.ref[object](stream)
+        yield
+    finally:
+        for i, ref in swapped:
+            refs[i] = ref
 
 
 def map_to_ref(t: Tensor | None) -> StorageWeakRefWrapper | None:

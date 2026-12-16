@@ -2,7 +2,7 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
-from torch._dynamo.source import Source
+from torch._dynamo.source import CurrentStreamSource, Source
 
 
 PyCodegen = Any
@@ -27,6 +27,8 @@ def stash_graph_created_object(obj: object) -> object:
 
 
 CURRENT_STREAM_INDEX = 0
+# Explicit current_stream(device) queries can occupy additional registry slots.
+current_stream_indices: tuple[int, ...] = ()
 
 
 class _UnusedCurrentStream:
@@ -52,12 +54,15 @@ class UserObjectRegistry:
         # True while the graph hasn't referenced the current stream registered
         # at CURRENT_STREAM_INDEX, so pre-graph bytecode can skip looking it up.
         self.current_stream_unused = False
+        self.current_stream_indices: list[int] = []
 
     def needs_pre_graph_store(self) -> bool:
         n = len(self.bytecode_constructors)
         return n > 1 or (n == 1 and not self.current_stream_unused)
 
     def install(self) -> None:
+        global current_stream_indices
+        current_stream_indices = tuple(self.current_stream_indices)
         index_to_external_object_weakref[:] = self.weakrefs
 
     def register(
@@ -136,11 +141,17 @@ def get_external_object_by_index(index: int) -> object:
     return obj
 
 
-def store_user_object_weakrefs(*args: object) -> None:
+def store_user_object_weakrefs(
+    *args: object, stream_indices: tuple[int, ...] = ()
+) -> None:
+    global current_stream_indices
+    current_stream_indices = stream_indices
     index_to_external_object_weakref[:] = map(weakref.ref, args)
 
 
 def reset_user_object_tracking() -> None:
+    global current_stream_indices
+    current_stream_indices = ()
     index_to_external_object_weakref.clear()
     keep_alive.clear()
 
@@ -186,7 +197,10 @@ def register_user_object(value: object, source: Source) -> int:
             hints=[],
             from_exc=e,
         )
-    return _require_active_registry().register(ref, lambda cg: cg(source))
+    registry = _require_active_registry()
+    if isinstance(source, CurrentStreamSource):
+        registry.current_stream_indices.append(len(registry.weakrefs))
+    return registry.register(ref, lambda cg: cg(source))
 
 
 # Register a callback so invoke_leaf_function can retrieve nn.Module instances at runtime.

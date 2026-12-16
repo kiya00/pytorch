@@ -24,7 +24,7 @@ import torch
 import torch.fx as fx
 from torch import Tensor
 from torch._custom_class_base import CustomClassBase
-from torch._dynamo import config as dynamo_config
+from torch._dynamo import config as dynamo_config, graph_bytecode_inputs
 from torch._dynamo.callback import callback_handler, CallbackTrigger
 from torch._dynamo.graph_bytecode_inputs import (
     index_to_external_object_weakref,
@@ -129,6 +129,7 @@ def _snapshot_external_objects(ctx: Any) -> None:
     """Snapshot the external object registry onto ctx for backward restore."""
     # Empty dict is common (for backward passes), short circuit.
     if index_to_external_object_weakref:
+        ctx._current_stream_indices = graph_bytecode_inputs.current_stream_indices
         ctx._external_objects = {
             k: r
             for k, ref in enumerate(index_to_external_object_weakref)
@@ -3820,6 +3821,9 @@ class _AOTDispatchAutogradFunctionFactory:
                         ),
                     )
 
+                graph_bytecode_inputs.current_stream_indices = getattr(
+                    ctx, "_current_stream_indices", ()
+                )
                 for idx, obj in getattr(ctx, "_external_objects", {}).items():
                     set_external_object_by_index(idx, obj)
 
