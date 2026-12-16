@@ -3503,15 +3503,7 @@ class OutputGraph(OutputGraphCommon):
                 for var_name in tmp_vars:
                     cg.append_output(cg.create_load(var_name))
 
-                if indices := self.user_objects.current_stream_indices:
-                    cg.append_output(cg.create_load_const(tuple(indices)))
-                    cg.extend_output(
-                        cg.create_call_function_kw(
-                            len(tmp_vars) + 1, ("stream_indices",), False
-                        )
-                    )
-                else:
-                    cg.call_function(len(tmp_vars), False)
+                cg.call_function(len(tmp_vars), False)
                 cg.pop_top()
 
             for idx, arg in enumerate(self.graphargs):

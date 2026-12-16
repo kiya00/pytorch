@@ -12,6 +12,7 @@ from ..bytecode_transformation import create_call_function
 from ..exc import TYPE_CHECKING, unimplemented
 from ..graph_bytecode_inputs import (
     CURRENT_STREAM_INDEX,
+    CurrentStreamBinding,
     get_external_object_by_index,
     mark_current_stream_used,
     register_current_stream,
@@ -63,14 +64,14 @@ def _codegen_current_stream(device: torch.device, cg: "PyCodegen") -> None:
             "stash_graph_created_object",
         )
     )
-    cg(CurrentStreamSource(device))
+    CurrentStreamBinding.reconstruct(CurrentStreamSource(device), cg)
     cg.extend_output(create_call_function(1, False))
 
 
 def get_current_stream(device: torch.device) -> int:
     stream = torch.accelerator.current_stream(device)
     return register_graph_created_object(
-        stream, lambda _, cg: _codegen_current_stream(device, cg)
+        CurrentStreamBinding(stream), lambda _, cg: _codegen_current_stream(device, cg)
     )
 
 

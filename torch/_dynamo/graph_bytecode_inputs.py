@@ -1,7 +1,9 @@
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
+import torch
 from torch._dynamo.source import CurrentStreamSource, Source
 
 
@@ -27,8 +29,19 @@ def stash_graph_created_object(obj: object) -> object:
 
 
 CURRENT_STREAM_INDEX = 0
-# Explicit current_stream(device) queries can occupy additional registry slots.
-current_stream_indices: tuple[int, ...] = ()
+
+
+class CurrentStreamBinding:
+    """A current-stream query, distinct from a user-supplied stream."""
+
+    def __init__(self, stream: torch.Stream) -> None:
+        self.stream = stream
+
+    @staticmethod
+    def reconstruct(source: CurrentStreamSource, cg: PyCodegen) -> None:
+        cg.add_push_null(lambda: cg.load_import_from(__name__, "CurrentStreamBinding"))
+        cg(source)
+        cg.call_function(1, False)
 
 
 class _UnusedCurrentStream:
@@ -54,15 +67,12 @@ class UserObjectRegistry:
         # True while the graph hasn't referenced the current stream registered
         # at CURRENT_STREAM_INDEX, so pre-graph bytecode can skip looking it up.
         self.current_stream_unused = False
-        self.current_stream_indices: list[int] = []
 
     def needs_pre_graph_store(self) -> bool:
         n = len(self.bytecode_constructors)
         return n > 1 or (n == 1 and not self.current_stream_unused)
 
     def install(self) -> None:
-        global current_stream_indices
-        current_stream_indices = tuple(self.current_stream_indices)
         index_to_external_object_weakref[:] = self.weakrefs
 
     def register(
@@ -138,20 +148,40 @@ def get_external_object_by_index(index: int) -> object:
     obj = index_to_external_object_weakref[index]()
     if obj is None:
         raise AssertionError("User object is no longer alive")
+    if type(obj) is CurrentStreamBinding:
+        return obj.stream
     return obj
 
 
-def store_user_object_weakrefs(
-    *args: object, stream_indices: tuple[int, ...] = ()
-) -> None:
-    global current_stream_indices
-    current_stream_indices = stream_indices
+@contextmanager
+def override_current_stream(stream: torch.Stream) -> Iterator[None]:
+    """Use the warmup or capture stream for queries on its device.
+
+    Explicit current_stream(device) queries can have their own bindings outside
+    slot zero. A nested call can replace the registry, so restore the bindings
+    themselves rather than writing to the slots of the newly installed graph.
+    """
+    set_external_object_by_index(CURRENT_STREAM_INDEX, stream)
+    saved = [
+        (binding, binding.stream)
+        for binding in (ref() for ref in index_to_external_object_weakref)
+        if type(binding) is CurrentStreamBinding
+        and binding.stream.device == stream.device
+    ]
+    try:
+        for binding, _ in saved:
+            binding.stream = stream
+        yield
+    finally:
+        for binding, original in saved:
+            binding.stream = original
+
+
+def store_user_object_weakrefs(*args: object) -> None:
     index_to_external_object_weakref[:] = map(weakref.ref, args)
 
 
 def reset_user_object_tracking() -> None:
-    global current_stream_indices
-    current_stream_indices = ()
     index_to_external_object_weakref.clear()
     keep_alive.clear()
 
@@ -185,6 +215,15 @@ def register_graph_created_object(
 
 # Register a user object to be used in the graph
 def register_user_object(value: object, source: Source) -> int:
+    if isinstance(source, CurrentStreamSource):
+        if not isinstance(value, torch.Stream):
+            raise AssertionError("Expected a stream for CurrentStreamSource")
+
+        return register_graph_created_object(
+            CurrentStreamBinding(value),
+            lambda _, cg: CurrentStreamBinding.reconstruct(source, cg),
+        )
+
     try:
         ref = weakref.ref(value)
     except TypeError as e:
@@ -197,10 +236,7 @@ def register_user_object(value: object, source: Source) -> int:
             hints=[],
             from_exc=e,
         )
-    registry = _require_active_registry()
-    if isinstance(source, CurrentStreamSource):
-        registry.current_stream_indices.append(len(registry.weakrefs))
-    return registry.register(ref, lambda cg: cg(source))
+    return _require_active_registry().register(ref, lambda cg: cg(source))
 
 
 # Register a callback so invoke_leaf_function can retrieve nn.Module instances at runtime.

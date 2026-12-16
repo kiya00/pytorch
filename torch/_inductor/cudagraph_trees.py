@@ -57,12 +57,8 @@ import torch._inductor.graph_tree_backend as tree_backend
 import torch.fx
 from torch import Tensor
 from torch._custom_class_base import CustomClassBase
-from torch._dynamo import graph_bytecode_inputs
 from torch._dynamo.callback import CallbackTrigger
-from torch._dynamo.graph_bytecode_inputs import (
-    CURRENT_STREAM_INDEX,
-    set_external_object_by_index,
-)
+from torch._dynamo.graph_bytecode_inputs import override_current_stream
 from torch._dynamo.mutation_guard import GenerationTracker
 from torch._dynamo.utils import counters, dynamo_timed, preserve_rng_state
 from torch._inductor import cudagraph_pool_borrow
@@ -727,32 +723,6 @@ def _use_cuda_memory_pool_manager(
     torch.accelerator.current_stream().wait_stream(stream)
 
 
-@contextlib.contextmanager
-def _update_current_stream_external_object() -> Generator[None, None, None]:
-    """Update the external object registry so custom ops see the capture stream.
-
-    During cudagraph recording/warmup the current stream differs from the
-    trace-time default stream. Explicit current_stream(device) queries for
-    another device have their own slots. Redirect queries for the capture
-    device as well so event record/wait operations join the capture.
-    """
-    stream = torch.accelerator.current_stream()
-    set_external_object_by_index(CURRENT_STREAM_INDEX, stream)
-    refs = graph_bytecode_inputs.index_to_external_object_weakref
-    swapped = []
-    try:
-        for i in graph_bytecode_inputs.current_stream_indices:
-            ref = refs[i]
-            obj = ref()
-            if isinstance(obj, torch.Stream) and obj.device == stream.device:
-                swapped.append((i, ref))
-                refs[i] = weakref.ref[object](stream)
-        yield
-    finally:
-        for i, ref in swapped:
-            refs[i] = ref
-
-
 def map_to_ref(t: Tensor | None) -> StorageWeakRefWrapper | None:
     if not isinstance(t, torch.Tensor):
         if t is not None:
@@ -863,7 +833,7 @@ class CUDAWarmupNode:
                 self.device_index, self.cuda_graphs_pool, self.stream
             ),
             # NB: must go after _use_cuda_memory_pool_manager which switches the stream
-            _update_current_stream_external_object(),
+            override_current_stream(torch.accelerator.current_stream()),
             graph_interface.warmup_execution_context(),
             get_history_recording(),
         ):
@@ -1554,7 +1524,7 @@ class CUDAGraphNode:
                     self.device, self.cuda_graphs_pool, self.stream
                 ),
                 # NB: must go after _use_cuda_memory_pool_manager which switches the stream
-                _update_current_stream_external_object(),
+                override_current_stream(torch.accelerator.current_stream()),
                 graph_interface.warmup_execution_context(),
                 get_history_recording(),
             ):
@@ -1603,7 +1573,7 @@ class CUDAGraphNode:
                 mode=tree_backend.GraphTreeCaptureMode.MODEL,
             ),
             # NB: must go after graph capture switches the stream
-            _update_current_stream_external_object(),
+            override_current_stream(torch.accelerator.current_stream()),
             graph_interface.capture_execution_context(),
             get_history_recording(),
         ):

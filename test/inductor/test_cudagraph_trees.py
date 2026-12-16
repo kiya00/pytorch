@@ -519,9 +519,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             return self.get_manager().debug_checkpointing_counter
 
         @onlyCUDA
+        @requires_multigpu()
         def test_current_stream_non_current_device(self, device):
-            if torch.cuda.device_count() < 2:
-                self.skipTest("requires a second CUDA device")
             side = torch.cuda.Stream(device=device)
             ready, done = torch.cuda.Event(), torch.cuda.Event()
 
@@ -542,6 +541,58 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                     self.assertEqual(compiled(x), x * 2 + 1)
                 manager = self.get_manager(side.device.index)
                 self.assertEqual(manager.path_state, ExecutionState.EXECUTION)
+
+        @onlyCUDA
+        @requires_multigpu()
+        @config.patch(implicit_fallbacks=True)
+        def test_current_stream_nested_warmup(self, device):
+            ready, done = torch.cuda.Event(), torch.cuda.Event()
+
+            @torch.compile(backend="eager", fullgraph=True)
+            def inner(x):
+                done.record(torch.cuda.current_stream())
+                return x + 1
+
+            @torch.library.custom_op("mylib::nested_stream_call", mutates_args=())
+            def nested(x: torch.Tensor) -> torch.Tensor:
+                return inner(x)
+
+            @nested.register_fake
+            def _(x):
+                return torch.empty_like(x)
+
+            @torch.compile(mode="reduce-overhead", fullgraph=True)
+            def outer(x):
+                ready.record(torch.cuda.current_stream(x.device))
+                return nested(x * 2)
+
+            x = torch.ones(128, device=device)
+            inner(x)
+            with torch.cuda.device(1 if self.device_idx == 0 else 0):
+                # The nested call installs a shorter registry during warmup.
+                self.assertEqual(outer(x), x * 2 + 1)
+
+        @onlyCUDA
+        @requires_multigpu()
+        def test_current_stream_expired_before_backward(self, device):
+            event = torch.cuda.Event()
+
+            @torch.compile(backend="eager", fullgraph=True)
+            def other(x):
+                event.record(torch.cuda.current_stream(x.device))
+                return x + 1
+
+            train = torch.compile(torch.sin, mode="reduce-overhead", fullgraph=True)
+            x = torch.ones(128, device=device, requires_grad=True)
+            with torch.cuda.device(1 if self.device_idx == 0 else 0):
+                train(x)
+                torch.compiler.cudagraph_mark_step_begin()
+                other(x)
+                # Cached forward can see a dead stream weakref left by other.
+                y = train(x)
+                torch._dynamo.graph_bytecode_inputs.reset_user_object_tracking()
+                y.sum().backward()
+                self.assertEqual(x.grad, x.cos())
 
         def test_run_simple(self, device):
             def foo(x):

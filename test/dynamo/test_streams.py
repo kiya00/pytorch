@@ -1502,10 +1502,12 @@ class <lambda>(torch.nn.Module):
         from torch._dynamo.graph_bytecode_inputs import get_external_object_by_index
         from torch._dynamo.variables.streams import get_current_stream
 
+        indices = []
         cur_stream = torch.accelerator.current_stream(device)
 
         def stream_generation_backend(gm, *args, **kwargs):  # type: ignore[no-untyped-def]
             s0_ind = get_current_stream(torch.device(device))
+            indices.append(s0_ind)
             self.assertEqual(get_external_object_by_index(s0_ind), cur_stream)
             with gm.graph.inserting_after(next(iter(gm.graph.nodes))):
                 gm.graph.call_function(
@@ -1525,6 +1527,29 @@ class <lambda>(torch.nn.Module):
             return x + 1
 
         fn(torch.ones(2, 2, device=device))
+        # Graph-created stream bindings must outlive the generated frame.
+        gc.collect()
+        self.assertEqual(get_external_object_by_index(indices[0]), cur_stream)
+
+    def test_current_stream_override_preserves_user_stream(self, device):
+        from torch._dynamo.graph_bytecode_inputs import (
+            CurrentStreamBinding,
+            override_current_stream,
+        )
+
+        self.addCleanup(reset_user_object_tracking)
+        caller = torch.accelerator.current_stream(device)
+        capture = torch.Stream(device=device)
+        query = CurrentStreamBinding(caller)
+        store_user_object_weakrefs(caller, query, caller)
+        with self.assertRaisesRegex(RuntimeError, "abort"):
+            with override_current_stream(capture):
+                self.assertIs(get_external_object_by_index(1), capture)
+                # A user can pass the same stream explicitly as an argument.
+                self.assertIs(get_external_object_by_index(2), caller)
+                raise RuntimeError("abort")
+        self.assertIs(get_external_object_by_index(1), caller)
+        self.assertIs(get_external_object_by_index(2), caller)
 
     def test_stream_with_mutation(self, device):
         def fn(x, y):
