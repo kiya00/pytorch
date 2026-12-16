@@ -44,6 +44,12 @@ class CurrentStreamBinding:
         cg.call_function(1, False)
 
 
+class _CaptureStreamRef(weakref.ref[object]):
+    """Marks the active warmup or capture stream in slot zero."""
+
+    __slots__ = ()
+
+
 class _UnusedCurrentStream:
     pass
 
@@ -149,32 +155,34 @@ def get_external_object_by_index(index: int) -> object:
     if obj is None:
         raise AssertionError("User object is no longer alive")
     if type(obj) is CurrentStreamBinding:
+        ref = index_to_external_object_weakref[CURRENT_STREAM_INDEX]
+        if type(ref) is _CaptureStreamRef:
+            stream = ref()
+            if isinstance(stream, torch.Stream) and stream.device == obj.stream.device:
+                return stream
         return obj.stream
     return obj
 
 
 @contextmanager
 def override_current_stream(stream: torch.Stream) -> Iterator[None]:
-    """Use the warmup or capture stream for queries on its device.
+    """Mark slot zero for current-stream queries on the capture device.
 
-    Explicit current_stream(device) queries can have their own bindings outside
-    slot zero. A nested call can replace the registry, so restore the bindings
-    themselves rather than writing to the slots of the newly installed graph.
+    AOTAutograd snapshots the objects behind the weakrefs. Tagging the
+    weakref keeps the override out of backward snapshots. This context
+    holds the stream alive until the end of warmup or recording.
     """
-    set_external_object_by_index(CURRENT_STREAM_INDEX, stream)
-    saved = [
-        (binding, binding.stream)
-        for binding in (ref() for ref in index_to_external_object_weakref)
-        if type(binding) is CurrentStreamBinding
-        and binding.stream.device == stream.device
-    ]
+    refs = index_to_external_object_weakref
+    # The registry can be empty for graphs without external objects.
+    previous = refs[:1]
+    capture = _CaptureStreamRef(stream)
+    refs[:1] = [capture]
     try:
-        for binding, _ in saved:
-            binding.stream = stream
         yield
     finally:
-        for binding, original in saved:
-            binding.stream = original
+        # A nested compiled call may have installed a different registry.
+        if refs and refs[CURRENT_STREAM_INDEX] is capture:
+            refs[:1] = previous
 
 
 def store_user_object_weakrefs(*args: object) -> None:

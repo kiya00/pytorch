@@ -18,8 +18,10 @@ from torch._dynamo.device_interface import (
 )
 from torch._dynamo.graph_bytecode_inputs import (
     CURRENT_STREAM_INDEX,
+    CurrentStreamBinding,
     get_external_object_by_index,
     index_to_external_object_weakref,
+    override_current_stream,
     reset_user_object_tracking,
     store_user_object_weakrefs,
 )
@@ -1532,11 +1534,6 @@ class <lambda>(torch.nn.Module):
         self.assertEqual(get_external_object_by_index(indices[0]), cur_stream)
 
     def test_current_stream_override_preserves_user_stream(self, device):
-        from torch._dynamo.graph_bytecode_inputs import (
-            CurrentStreamBinding,
-            override_current_stream,
-        )
-
         self.addCleanup(reset_user_object_tracking)
         caller = torch.accelerator.current_stream(device)
         capture = torch.Stream(device=device)
@@ -1548,8 +1545,34 @@ class <lambda>(torch.nn.Module):
                 # A user can pass the same stream explicitly as an argument.
                 self.assertIs(get_external_object_by_index(2), caller)
                 raise RuntimeError("abort")
+        self.assertIs(get_external_object_by_index(0), caller)
         self.assertIs(get_external_object_by_index(1), caller)
         self.assertIs(get_external_object_by_index(2), caller)
+
+    def test_current_stream_override_empty_registry(self, device):
+        self.addCleanup(reset_user_object_tracking)
+        reset_user_object_tracking()
+        with override_current_stream(torch.Stream(device=device)):
+            self.assertIsInstance(get_external_object_by_index(0), torch.Stream)
+        self.assertEqual(index_to_external_object_weakref, [])
+
+    def test_current_stream_nested_registry(self, device):
+        self.addCleanup(reset_user_object_tracking)
+        caller = torch.accelerator.current_stream(device)
+        outer, inner = torch.Stream(device=device), torch.Stream(device=device)
+        query = CurrentStreamBinding(caller)
+        store_user_object_weakrefs(caller, query)
+        with override_current_stream(outer):
+            with override_current_stream(inner):
+                self.assertIs(get_external_object_by_index(1), inner)
+            self.assertIs(get_external_object_by_index(0), outer)
+            self.assertIs(get_external_object_by_index(1), outer)
+            # A nested compiled graph installs its own registry.
+            other = CurrentStreamBinding(inner)
+            store_user_object_weakrefs(inner, other)
+            self.assertIs(get_external_object_by_index(1), inner)
+        self.assertIs(get_external_object_by_index(0), inner)
+        self.assertIs(get_external_object_by_index(1), inner)
 
     def test_stream_with_mutation(self, device):
         def fn(x, y):
@@ -4508,6 +4531,15 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
         x = torch.zeros(1, device="cuda")
         compiled = torch.compile(fn_cuda_stream, backend="eager", fullgraph=True)
         self.assertEqual(compiled(x), fn_cuda_stream(x))
+
+    @requires_multigpu
+    def test_current_stream_override_other_device(self):
+        self.addCleanup(reset_user_object_tracking)
+        caller = torch.cuda.current_stream(0)
+        query = CurrentStreamBinding(caller)
+        store_user_object_weakrefs(caller, query)
+        with override_current_stream(torch.cuda.Stream(device=1)):
+            self.assertIs(get_external_object_by_index(1), caller)
 
     @requires_multigpu
     def test_cuda_current_stream_other_device(self):
