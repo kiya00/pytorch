@@ -33,7 +33,7 @@ from typing import Any, NamedTuple, TYPE_CHECKING
 
 import torch
 from torch.cuda import green_contexts
-from torch.cuda.memory import LocalizedAllocator, MemPool
+from torch.cuda.memory import _LocalizationMemPool, LocalizedAllocator, MemPool
 
 
 # torch.nn is imported lazily inside the functions that need it; importing it
@@ -119,8 +119,7 @@ class _LocalizationPools:
         # Native pools bind to the current device, independently of the allocator.
         with torch.cuda.device(ctx.device):
             self.mempools = tuple(
-                MemPool(LocalizedAllocator(i, device=ctx.device).allocator())
-                for i in range(ctx.num_partitions)
+                _LocalizationMemPool(i) for i in range(ctx.num_partitions)
             )
             self.weight_pools = tuple(
                 MemPool(LocalizedAllocator(i, device=ctx.device).allocator())
@@ -463,9 +462,10 @@ class _LocalizedTensor(torch.Tensor):
                 )
             localized_halves[i] = list(v._halves)
 
-        with torch.cuda.device(primary._ctx.device):
-            _check_cuda_graph_capture()
-            caller_stream = torch.cuda.current_stream()
+        if not torch.compiler.is_compiling():
+            with torch.cuda.device(primary._ctx.device):
+                _check_cuda_graph_capture()
+        caller_stream = torch.cuda.current_stream(primary._ctx.device)
 
         # Mark non-localized inputs as ready on the calling stream so each
         # branch can wait on this event before reading them.
@@ -494,8 +494,11 @@ class _LocalizedTensor(torch.Tensor):
                 with torch.cuda.stream(stream):
                     stream.wait_event(primary._default_event)
                     try:
-                        with torch.cuda.use_mem_pool(
-                            primary._pools.mempools[b], device=primary._ctx.device
+                        with (
+                            torch.fx.traceback.annotate({"localization": True}),
+                            torch.cuda.use_mem_pool(
+                                primary._pools.mempools[b], device=primary._ctx.device
+                            ),
                         ):
                             h = func(*per_branch_args, **per_branch_kwargs)
                     finally:
@@ -643,9 +646,11 @@ def localize(
       therefore becomes the localized parameter, so references taken before
       the call (``w = model.fc.weight``) and tied parameters
       (``head.weight = embed.weight``) need no update.
-    * Unlocalizable holders of a tied weight (such as ``nn.Embedding``) will
-      reify the full tensor on each forward via the slow concat path, but
-      produce correct results.
+    * Using a localized parameter in operations other than ``F.linear`` can
+      cause a graph break in :func:`torch.compile`, even if the parameter is
+      not shared across modules. Examples include embedding lookups,
+      ``weight.sum()``, and ``x @ weight.t()``. With ``fullgraph=True``, a graph
+      break causes compilation to fail.
     * Unregistered module types, and registered ones that are already
       localized, are left alone. A layer that overrides the registered
       ``forward`` on its class or instance is skipped with a warning.
@@ -688,8 +693,8 @@ def localize(
           This restriction is not enforced at runtime. Concurrent calls can
           silently produce incorrect results. Different caller streams share
           one branch stream per domain, so a slow call can delay later calls.
-        * **Eager only.** Localizing CUDA parameters or running a localized
-          forward during CUDA graph capture raises a :class:`RuntimeError`.
+        * **Manual capture.** Localizing CUDA parameters or running a localized
+          eager forward during manual CUDA graph capture raises a :class:`RuntimeError`.
         * **Read-only parameters.** Finish all weight changes (loading
           checkpoints, initialization, dtype/device conversion) and all saving
           or copying *before* calling :func:`localize`. After localization:
@@ -710,6 +715,10 @@ def localize(
           unsupported.
         * **Custom localizable ops** must not retain temporary allocations
           made inside their per-branch execution pools after the call returns.
+        * **CUDA graphs.** Inductor can capture localized modules when CUDA
+          Graph Trees are enabled, for example with
+          ``torch.compile(..., mode="reduce-overhead")``. With
+          ``backend="cudagraphs"``, localized modules run without CUDA graphs.
 
     Args:
         module: the module (or model) to walk. Mutated in place.
@@ -756,6 +765,8 @@ def localize(
     _register_default_localizable_ops()
 
     def _swap_to_localized(p: torch.Tensor, pools: _LocalizationPools) -> None:
+        from torch._dynamo.decorators import mark_static_address
+
         new = nn.Parameter(_localize_tensor(p, pools), requires_grad=p.requires_grad)
         # swap_tensors inspects the parameter's autograd edge when anything
         # else still references it (use_count 2), and inference mode leaves
@@ -767,6 +778,10 @@ def localize(
         # not about this bookkeeping.
         with torch.inference_mode(False):
             torch.utils.swap_tensors(p, new)
+        # nn.Parameter detaches the wrapper and rebuilds its halves. Mark
+        # the final tensors so CUDA Graph Trees can reuse their addresses.
+        for half in p._halves:  # type: ignore[attr-defined]
+            mark_static_address(half)
 
     # Module types some registered op declared, and the parameters to rewrite
     # on each: the op's localized positions, named.  For F.linear those are
